@@ -1,0 +1,92 @@
+name: Build and publish Pipi & Tangyuan
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Deploy to the public homepage (leave off for validation)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: pipi-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Assemble approved static site
+        env:
+          RELEASE_TAG: pipi-web-v7.14.1-rc.32-packed08
+          ARCHIVE_SHA256: a36417ee67b27c69090d2e17b3540807bec5fc81df62bf01753c33983fa1845d
+          ARCHIVE_NAME: Pipi-Tangyuan-Pages-7.14.1-packed08-full.zip
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 2 -o "$RUNNER_TEMP/pipi.zip" "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$ARCHIVE_NAME"
+          echo "$ARCHIVE_SHA256  $RUNNER_TEMP/pipi.zip" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/site"
+          git archive HEAD | tar -xC "$RUNNER_TEMP/site"
+          python - "$RUNNER_TEMP/pipi.zip" "$RUNNER_TEMP/site" <<'PYBUILD'
+          import shutil
+          import stat
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+          
+          archive, root = map(Path, sys.argv[1:])
+          root = root.resolve(strict=True)
+          limit = 1_000_000_000
+          assert not (root / 'pipi').exists(), 'Existing pipi namespace would be overwritten'
+          index = root / 'index.html'
+          assert index.is_file() and not index.is_symlink()
+          for old in (root / '.github',):
+              if old.is_dir() and not old.is_symlink():
+                  shutil.rmtree(old)
+          with ZipFile(archive) as bundle:
+              seen = set()
+              entries = []
+              for info in bundle.infolist():
+                  name = info.filename
+                  parts = name.rstrip('/').split('/')
+                  assert all(p and p not in ('.', '..') for p in parts) and '\\' not in name, name
+                  assert not stat.S_ISLNK(info.external_attr >> 16), name
+                  assert name not in seen, name
+                  seen.add(name)
+                  if not info.is_dir() and (name == 'index.html' or name.startswith('pipi/')):
+                      assert info.file_size < 95_000_000, name
+                      entries.append(info)
+              critical = {'index.html', 'pipi/dist/runtime/v0.27.7/pyodide.asm.wasm', 'pipi/world/scene-boot.js'}
+              assert critical <= {v.filename for v in entries}, 'Game files missing'
+              seed_bytes = sum(x.stat().st_size for x in root.rglob('*') if x.is_file() and not x.is_symlink())
+              assert seed_bytes - index.stat().st_size + sum(v.file_size for v in entries) < limit, 'Pages exceeds 1 GB limit'
+              for info in entries:
+                  target = root / info.filename
+                  target.parent.mkdir(exist_ok=True, parents=True)
+                  with bundle.open(info) as src, target.open('wb' if info.filename == 'index.html' else 'xb') as out:
+                      shutil.copyfileobj(src, out, 1024 * 1024)
+              assert '/pipi/world/' in index.read_text(encoding='utf-8')
+              print('Published artifact candidate:', len(entries), 'overlaid files')
+          PYBUILD
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+          retention-days: 2
+  deploy:
+    if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy validated artifact
+        id: deployment
+        uses: actions/deploy-pages@v4
